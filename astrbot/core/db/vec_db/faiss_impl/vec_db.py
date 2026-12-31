@@ -1,6 +1,7 @@
 import asyncio
 import time
 import uuid
+from collections.abc import Sequence
 
 import numpy as np
 
@@ -258,6 +259,7 @@ class FaissVecDB(BaseVecDB):
         metadata_filters: dict | None = None,
         *,
         k: int | None = None,
+        query_embedding: Sequence[float] | np.ndarray | None = None,
     ) -> list[Result]:
         """Retrieve similar documents from FAISS.
 
@@ -268,6 +270,7 @@ class FaissVecDB(BaseVecDB):
             rerank: Whether to rerank matches when a reranker is available.
             metadata_filters: Metadata constraints on matching documents.
             k: Legacy keyword for top_k.
+            query_embedding: Optional precomputed embedding vector for ``query``.
 
         Returns:
             Matching documents in ranked order.
@@ -280,15 +283,20 @@ class FaissVecDB(BaseVecDB):
         elif k is not None:
             raise TypeError("Specify only one of top_k and k")
 
-        embedding = await self.embedding_provider.get_embedding(query)
+        embedding = (
+            query_embedding
+            if query_embedding is not None
+            else await self.embedding_provider.get_embedding(query)
+        )
         scores, indices = await self.embedding_storage.search(
             vector=np.array(embedding).astype("float32"),
             k=fetch_k if metadata_filters else top_k,
         )
         if len(indices[0]) == 0 or indices[0][0] == -1:
             return []
-        # normalize scores
-        scores[0] = 1.0 - (scores[0] / 2.0)
+        # Convert squared L2 distance of unit vectors to cosine similarity,
+        # clamping float32 rounding noise to [-1.0, 1.0].
+        scores[0] = np.clip(1.0 - (scores[0] / 2.0), -1.0, 1.0)
         fetched_docs = await self.document_storage.get_documents(
             metadata_filters=metadata_filters or {},
             ids=indices[0],

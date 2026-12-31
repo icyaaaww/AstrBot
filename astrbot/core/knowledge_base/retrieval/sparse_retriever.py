@@ -3,6 +3,7 @@
 使用 BM25 算法进行基于关键词的文档检索
 """
 
+import asyncio
 import json
 import os
 import unicodedata
@@ -84,16 +85,31 @@ class SparseRetriever:
         """
         fts_results = []
         fallback_kb_ids = []
-        query_tokens = tokenize_text(query, self.hit_stopwords)
+        query_tokens = await asyncio.to_thread(tokenize_text, query, self.hit_stopwords)
+
+        valid_targets: list[tuple[str, FaissVecDB, int]] = []
         for kb_id in kb_ids:
             vec_db: FaissVecDB | None = kb_options.get(kb_id, {}).get("vec_db")
             if not vec_db:
                 continue
             top_k_sparse = kb_options.get(kb_id, {}).get("top_k_sparse", 50)
-            result = await vec_db.document_storage.search_sparse(
-                query_tokens=query_tokens,
-                limit=top_k_sparse,
+            valid_targets.append((kb_id, vec_db, top_k_sparse))
+
+        search_outputs = (
+            await asyncio.gather(
+                *(
+                    vec_db.document_storage.search_sparse(
+                        query_tokens=query_tokens,
+                        limit=top_k_sparse,
+                    )
+                    for _, vec_db, top_k_sparse in valid_targets
+                )
             )
+            if valid_targets
+            else []
+        )
+
+        for (kb_id, _, _), result in zip(valid_targets, search_outputs):
             if result is None:
                 fallback_kb_ids.append(kb_id)
                 continue
@@ -134,55 +150,78 @@ class SparseRetriever:
         query_tokens: list[str] | None = None,
     ) -> list[SparseResult]:
         if query_tokens is None:
-            query_tokens = tokenize_text(query, self.hit_stopwords)
+            query_tokens = await asyncio.to_thread(
+                tokenize_text, query, self.hit_stopwords
+            )
         if not query_tokens:
             return []
 
-        query_tokens = [_bm25_token(token) for token in query_tokens]
-        query_terms = set(query_tokens)
-        top_k_sparse = 0
-        results: list[SparseResult] = []
-        tokenized_corpus: list[list[str]] = []
-        matching_indices: list[int] = []
+        norm_query_tokens = [_bm25_token(token) for token in query_tokens]
+        query_terms = set(norm_query_tokens)
+
+        valid_targets: list[tuple[str, FaissVecDB, int]] = []
         for kb_id in kb_ids:
             vec_db: FaissVecDB | None = kb_options.get(kb_id, {}).get("vec_db")
             if not vec_db:
                 continue
-            for doc in await vec_db.document_storage.get_documents(
-                metadata_filters={}, limit=None, offset=None
-            ):
-                tokens = [
-                    _bm25_token(token)
-                    for token in tokenize_text(doc["text"], self.hit_stopwords)
-                ]
-                tokenized_corpus.append(tokens)
-                if query_terms.isdisjoint(tokens):
-                    continue
-                matching_indices.append(len(tokenized_corpus) - 1)
-                chunk_md = json.loads(doc["metadata"])
-                results.append(
-                    SparseResult(
-                        chunk_id=doc["doc_id"],
-                        chunk_index=chunk_md["chunk_index"],
-                        doc_id=chunk_md["kb_doc_id"],
-                        kb_id=kb_id,
-                        content=doc["text"],
-                        score=0.0,
-                    )
-                )
-            top_k_sparse += kb_options.get(kb_id, {}).get("top_k_sparse", 50)
+            valid_targets.append(
+                (kb_id, vec_db, kb_options.get(kb_id, {}).get("top_k_sparse", 50))
+            )
 
-        if not results:
+        if not valid_targets:
             return []
 
-        from rank_bm25 import BM25Okapi
+        top_k_sparse = sum(limit for _, _, limit in valid_targets)
+        doc_batches = await asyncio.gather(
+            *(
+                vec_db.document_storage.get_documents(
+                    metadata_filters={}, limit=None, offset=None
+                )
+                for _, vec_db, _ in valid_targets
+            )
+        )
+        stopwords = self.hit_stopwords
+        tokenizer = tokenize_text
 
-        bm25 = BM25Okapi(tokenized_corpus)
-        scores = bm25.get_batch_scores(query_tokens, matching_indices)
-        for result, score in zip(results, scores):
-            result.score = float(score)
+        def _score_corpus() -> list[SparseResult]:
+            results: list[SparseResult] = []
+            tokenized_corpus: list[list[str]] = []
+            matching_indices: list[int] = []
+            for (kb_id, _, _), docs in zip(valid_targets, doc_batches):
+                for doc in docs:
+                    tokens = [
+                        _bm25_token(token)
+                        for token in tokenizer(doc["text"], stopwords)
+                    ]
+                    tokenized_corpus.append(tokens)
+                    if query_terms.isdisjoint(tokens):
+                        continue
+                    matching_indices.append(len(tokenized_corpus) - 1)
+                    chunk_md = json.loads(doc["metadata"])
+                    results.append(
+                        SparseResult(
+                            chunk_id=doc["doc_id"],
+                            chunk_index=chunk_md["chunk_index"],
+                            doc_id=chunk_md["kb_doc_id"],
+                            kb_id=kb_id,
+                            content=doc["text"],
+                            score=0.0,
+                        )
+                    )
 
-        results.sort(key=lambda x: x.score, reverse=True)
-        for rank, result in enumerate(results, start=1):
-            result.rank = rank
-        return results[:top_k_sparse]
+            if not results:
+                return []
+
+            from rank_bm25 import BM25Okapi
+
+            bm25 = BM25Okapi(tokenized_corpus)
+            scores = bm25.get_batch_scores(norm_query_tokens, matching_indices)
+            for result, score in zip(results, scores):
+                result.score = float(score)
+
+            results.sort(key=lambda x: x.score, reverse=True)
+            for rank, result in enumerate(results, start=1):
+                result.rank = rank
+            return results[:top_k_sparse]
+
+        return await asyncio.to_thread(_score_corpus)

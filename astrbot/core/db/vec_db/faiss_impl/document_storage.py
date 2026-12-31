@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
@@ -18,6 +19,24 @@ from astrbot.core.knowledge_base.retrieval.tokenizer import (
 
 FTS_TABLE_NAME = "documents_fts"
 FTS_REBUILD_BATCH_SIZE = 1000
+_PERMANENT_FTS5_ERROR_MARKERS = (
+    "no such module: fts5",
+    "no such table",
+    "not an fts5",
+    "malformed",
+)
+
+
+def _is_permanent_fts5_error(exc: Exception) -> bool:
+    """Return True only when an exception indicates FTS5 is structurally unusable."""
+    candidates = (exc, exc.__cause__, getattr(exc, "orig", None))
+    for item in candidates:
+        if item is None:
+            continue
+        message = str(item).lower()
+        if any(marker in message for marker in _PERMANENT_FTS5_ERROR_MARKERS):
+            return True
+    return False
 
 
 class BaseDocModel(SQLModel, table=False):
@@ -548,11 +567,17 @@ class DocumentStorage:
                     {"query": match_query, "limit": int(limit)},
                 )
             except Exception as e:
-                logger.warning(
-                    f"FTS5 sparse search failed for {self.db_path}; "
-                    f"falling back to in-memory BM25: {e}",
-                )
-                self.fts5_available = False
+                if _is_permanent_fts5_error(e):
+                    logger.warning(
+                        f"FTS5 sparse search is unavailable for {self.db_path}; "
+                        f"disabling FTS5 and falling back to in-memory BM25: {e}",
+                    )
+                    self.fts5_available = False
+                else:
+                    logger.warning(
+                        f"Transient FTS5 sparse search failure for {self.db_path}; "
+                        f"falling back to in-memory BM25 for this query: {e}",
+                    )
                 return None
 
             rows = result.mappings().all()
@@ -590,7 +615,9 @@ class DocumentStorage:
         if not self.fts5_available:
             return
 
-        search_text = to_fts5_search_text(content, self.stopwords)
+        search_text = await asyncio.to_thread(
+            to_fts5_search_text, content, self.stopwords
+        )
         await session.execute(
             text(
                 f"""
@@ -610,16 +637,24 @@ class DocumentStorage:
         if not self.fts5_available:
             return
 
-        fts_params = [
-            {
-                "rowid": int(doc.id),
-                "search_text": to_fts5_search_text(content, self.stopwords),
-            }
+        pairs = [
+            (int(doc.id), content)
             for doc, content in zip(documents, contents)
             if doc.id is not None
         ]
-        if not fts_params:
+        if not pairs:
             return
+
+        stopwords = self.stopwords
+        fts_params = await asyncio.to_thread(
+            lambda: [
+                {
+                    "rowid": rowid,
+                    "search_text": to_fts5_search_text(content, stopwords),
+                }
+                for rowid, content in pairs
+            ]
+        )
 
         await session.execute(
             text(
@@ -650,7 +685,9 @@ class DocumentStorage:
         if not await self._fts_row_exists(session, rowid):
             return
 
-        search_text = to_fts5_search_text(content, self.stopwords)
+        search_text = await asyncio.to_thread(
+            to_fts5_search_text, content, self.stopwords
+        )
         await session.execute(
             text(
                 f"""
@@ -684,16 +721,24 @@ class DocumentStorage:
             session,
             [int(doc.id) for doc in docs_with_ids if doc.id is not None],
         )
-        fts_params = [
-            {
-                "rowid": int(doc.id),
-                "search_text": to_fts5_search_text(doc.text, self.stopwords),
-            }
+        pairs = [
+            (int(doc.id), doc.text)
             for doc in docs_with_ids
             if doc.id is not None and int(doc.id) in existing_rowids
         ]
-        if not fts_params:
+        if not pairs:
             return
+
+        stopwords = self.stopwords
+        fts_params = await asyncio.to_thread(
+            lambda: [
+                {
+                    "rowid": rowid,
+                    "search_text": to_fts5_search_text(doc_text, stopwords),
+                }
+                for rowid, doc_text in pairs
+            ]
+        )
 
         await session.execute(
             text(

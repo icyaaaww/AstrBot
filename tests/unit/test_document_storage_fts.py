@@ -101,3 +101,76 @@ async def test_document_storage_fts_recovers_from_legacy_non_fts_table(tmp_path)
     assert [result["doc_id"] for result in results] == ["legacy-fix"]
 
     await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_document_storage_fts_keeps_enabled_on_transient_error(
+    tmp_path, monkeypatch
+):
+    storage = DocumentStorage(str(tmp_path / "doc.db"))
+    await storage.initialize()
+    await storage.insert_document(
+        doc_id="chunk-1",
+        text="AstrBot FTS transient recovery",
+        metadata={"kb_doc_id": "doc-1", "kb_id": "kb-1", "chunk_index": 0},
+    )
+    storage._fts_index_ready = True
+
+    original_get_session = storage.get_session
+    fail_once = True
+
+    class TransientErrorSession:
+        def __init__(self, inner):
+            self._inner = inner
+
+        async def execute(self, *args, **kwargs):
+            raise RuntimeError("sqlite3.OperationalError: database is locked")
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def flaky_session():
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            yield TransientErrorSession(None)
+            return
+        async with original_get_session() as session:
+            yield session
+
+    monkeypatch.setattr(storage, "get_session", flaky_session)
+
+    first = await storage.search_sparse(["AstrBot"], limit=5)
+    assert first is None
+    assert storage.fts5_available is True
+
+    second = await storage.search_sparse(["AstrBot"], limit=5)
+    assert second is not None
+    assert [row["doc_id"] for row in second] == ["chunk-1"]
+
+    await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_document_storage_fts_disables_on_permanent_error(tmp_path, monkeypatch):
+    storage = DocumentStorage(str(tmp_path / "doc.db"))
+    await storage.initialize()
+    storage._fts_index_ready = True
+
+    from contextlib import asynccontextmanager
+
+    class MissingTableSession:
+        async def execute(self, *args, **kwargs):
+            raise RuntimeError("no such table: documents_fts")
+
+    @asynccontextmanager
+    async def broken_session():
+        yield MissingTableSession()
+
+    monkeypatch.setattr(storage, "get_session", broken_session)
+
+    result = await storage.search_sparse(["AstrBot"], limit=5)
+    assert result is None
+    assert storage.fts5_available is False
+
+    await storage.close()

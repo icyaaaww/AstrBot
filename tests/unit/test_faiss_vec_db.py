@@ -227,3 +227,102 @@ async def test_get_embeddings_batch_preserves_input_order_when_batches_finish_ou
 
     assert completion_order == ["chunk-2", "chunk-0"]
     assert embeddings == [[0.0], [1.0], [2.0], [3.0]]
+
+
+@pytest.mark.asyncio
+async def test_embedding_storage_normalizes_unnormalized_vectors_for_cosine_ranking(
+    tmp_path,
+) -> None:
+    index_path = tmp_path / "index.faiss"
+    storage = EmbeddingStorage(2, str(index_path))
+
+    # id=10 is aligned with the query direction (cosine=1.0) but has norm 10.0.
+    # id=20 has a smaller norm (0.2) and points away (cosine~0.0).
+    # Without L2 normalization, IndexFlatL2 wrongly ranks id=20 ahead of id=10.
+    await storage.insert_batch(
+        np.array([[10.0, 0.0], [0.0, 0.2]], dtype=np.float32),
+        [10, 20],
+    )
+
+    distances, indices = await storage.search(
+        np.array([5.0, 0.0], dtype=np.float32), k=2
+    )
+    sims = np.clip(1.0 - (distances[0] / 2.0), -1.0, 1.0)
+
+    assert list(indices[0]) == [10, 20]
+    assert sims[0] == pytest.approx(1.0, abs=1e-5)
+    assert sims[1] == pytest.approx(0.0, abs=1e-5)
+    assert list(tmp_path.glob(".faiss_tmp_*")) == []
+
+
+@pytest.mark.asyncio
+async def test_embedding_storage_handles_zero_vectors_without_nan(tmp_path) -> None:
+    storage = EmbeddingStorage(3, str(tmp_path / "index.faiss"))
+    await storage.insert(np.array([0.0, 0.0, 0.0], dtype=np.float32), 7)
+
+    distances, indices = await storage.search(
+        np.array([0.0, 0.0, 0.0], dtype=np.float32), k=1
+    )
+
+    assert int(indices[0][0]) == 7
+    assert np.isfinite(distances[0][0])
+
+
+@pytest.mark.asyncio
+async def test_embedding_storage_migrates_legacy_unnormalized_index_on_load(
+    tmp_path,
+) -> None:
+    import faiss
+
+    index_path = tmp_path / "legacy.faiss"
+    legacy_index = faiss.IndexIDMap(faiss.IndexFlatL2(2))
+    legacy_index.add_with_ids(
+        np.array([[10.0, 0.0], [0.0, 0.2]], dtype=np.float32),
+        np.array([101, 202], dtype=np.int64),
+    )
+    faiss.write_index(legacy_index, str(index_path))
+
+    migrated = EmbeddingStorage(2, str(index_path))
+    distances, indices = await migrated.search(
+        np.array([3.0, 0.0], dtype=np.float32), k=2
+    )
+    sims = np.clip(1.0 - (distances[0] / 2.0), -1.0, 1.0)
+
+    assert list(indices[0]) == [101, 202]
+    assert sims[0] == pytest.approx(1.0, abs=1e-5)
+    assert sims[1] == pytest.approx(0.0, abs=1e-5)
+    assert list(tmp_path.glob(".faiss_tmp_*")) == []
+
+    # Verify the migrated index persisted to disk with unit norms.
+    reloaded = faiss.read_index(str(index_path))
+    vectors = faiss.downcast_index(reloaded.index).reconstruct_n(0, reloaded.ntotal)
+    norms = np.linalg.norm(vectors, axis=1)
+    assert np.allclose(norms, 1.0, atol=1e-5)
+
+
+@pytest.mark.asyncio
+async def test_faiss_vec_db_retrieve_reuses_precomputed_query_embedding() -> None:
+    vec_db = FaissVecDB.__new__(FaissVecDB)
+    vec_db.embedding_provider = AsyncMock()
+    vec_db.embedding_storage = AsyncMock()
+    vec_db.embedding_storage.search.return_value = (
+        np.array([[-0.0001, 2.0]], dtype=np.float32),
+        np.array([[1, 2]], dtype=np.int64),
+    )
+    vec_db.document_storage = AsyncMock()
+    vec_db.document_storage.get_documents.return_value = [
+        {"id": 1, "text": "doc-1"},
+        {"id": 2, "text": "doc-2"},
+    ]
+
+    results = await FaissVecDB.retrieve(
+        vec_db,
+        "query",
+        top_k=2,
+        query_embedding=[1.0, 0.0],
+    )
+
+    vec_db.embedding_provider.get_embedding.assert_not_awaited()
+    assert [r.data["id"] for r in results] == [1, 2]
+    assert results[0].similarity == pytest.approx(1.0)
+    assert results[1].similarity == pytest.approx(0.0)

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import tempfile
+import threading
 from typing import TYPE_CHECKING
 
 import numpy as np
+
+from astrbot import logger
 
 if TYPE_CHECKING:
     import faiss
@@ -59,6 +63,65 @@ def _make_temp_file(prefix: str) -> str:
     return path
 
 
+def _normalize_vectors(vectors: np.ndarray) -> np.ndarray:
+    """L2-normalize a 2D float32 matrix without producing NaN for zero vectors."""
+    arr = np.array(vectors, dtype=np.float32, copy=True, order="C")
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    valid = (norms > 0) & np.isfinite(norms)
+    np.divide(arr, norms, out=arr, where=valid)
+    return arr
+
+
+def _normalize_loaded_index(index: faiss.Index, path: str | None) -> faiss.Index:
+    """Migrate a legacy unnormalized IndexIDMap(IndexFlatL2) in place without API calls."""
+    import faiss
+
+    if index.ntotal == 0:
+        return index
+    if not (hasattr(index, "id_map") and hasattr(index, "index")):
+        return index
+
+    try:
+        base = faiss.downcast_index(index.index)
+    except Exception:
+        base = index.index
+
+    if not hasattr(base, "reconstruct_n"):
+        logger.debug(
+            "Skipping L2 normalization check for non-reconstructable FAISS index: %s",
+            path or "<in-memory>",
+        )
+        return index
+
+    vectors = base.reconstruct_n(0, index.ntotal)
+    norms = np.linalg.norm(vectors, axis=1)
+    nonzero = (norms > 0) & np.isfinite(norms)
+    if not np.any(nonzero) or np.all(np.abs(norms[nonzero] - 1.0) <= 1e-3):
+        return index
+
+    ids = faiss.vector_to_array(index.id_map).copy().astype(np.int64, copy=False)
+    normalized = _normalize_vectors(vectors)
+    new_index = faiss.IndexIDMap(faiss.IndexFlatL2(index.d))
+    new_index.add_with_ids(normalized, ids)
+
+    if path:
+        try:
+            EmbeddingStorage._write_index(new_index, path)
+        except OSError as exc:
+            logger.warning(
+                "Failed to persist migrated L2-normalized FAISS index %s: %s",
+                path,
+                exc,
+            )
+
+    logger.info(
+        "Migrated legacy FAISS index (%d vectors) to L2-normalized vectors: %s",
+        index.ntotal,
+        path or "<in-memory>",
+    )
+    return new_index
+
+
 class EmbeddingStorage:
     def __init__(self, dimension: int, path: str | None = None) -> None:
         try:
@@ -69,9 +132,11 @@ class EmbeddingStorage:
             )
         self.dimension = dimension
         self.path = path
+        self._lock = threading.Lock()
         self.index = None
         if path and os.path.exists(path):
             self.index = self._read_index(path)
+            self.index = _normalize_loaded_index(self.index, path)
         else:
             if dimension <= 0:
                 raise ValueError(
@@ -105,41 +170,61 @@ class EmbeddingStorage:
 
     @staticmethod
     def _write_index(index: faiss.Index, path: str) -> None:
-        """保存 Faiss 索引，兼容含非 ASCII 字符的 Windows 路径。"""
+        """Atomically save a FAISS index, supporting non-ASCII Windows paths."""
         import faiss
 
-        dirname = os.path.dirname(path)
-        if dirname:
-            os.makedirs(dirname, exist_ok=True)
+        dirname = os.path.dirname(path) or "."
+        os.makedirs(dirname, exist_ok=True)
 
-        if not _needs_bridge(path):
-            faiss.write_index(index, path)
-            return
-
-        tmp = _make_temp_file("_faiss_write")
+        fd, stage_tmp = tempfile.mkstemp(
+            prefix=".faiss_tmp_", suffix=".faiss", dir=dirname
+        )
+        os.close(fd)
         try:
-            faiss.write_index(index, tmp)
-            shutil.move(tmp, path)
-        finally:
-            if os.path.exists(tmp):
+            if not _needs_bridge(path):
+                faiss.write_index(index, stage_tmp)
+            else:
+                ascii_tmp = _make_temp_file("_faiss_write")
                 try:
-                    os.remove(tmp)
+                    faiss.write_index(index, ascii_tmp)
+                    shutil.copy2(ascii_tmp, stage_tmp)
+                finally:
+                    if os.path.exists(ascii_tmp):
+                        try:
+                            os.remove(ascii_tmp)
+                        except OSError:
+                            pass
+            os.replace(stage_tmp, path)
+        finally:
+            if os.path.exists(stage_tmp):
+                try:
+                    os.remove(stage_tmp)
                 except OSError:
                     pass
 
     async def insert(self, vector: np.ndarray, id: int) -> None:
-        """插入向量"""
+        """L2-normalize and insert a single vector without blocking the event loop."""
         assert self.index is not None, "FAISS index is not initialized."
+        vector = np.asarray(vector, dtype=np.float32)
         if vector.shape[0] != self.dimension:
             raise ValueError(
                 f"向量维度不匹配, 期望: {self.dimension}, 实际: {vector.shape[0]}",
             )
-        self.index.add_with_ids(vector.reshape(1, -1), np.array([id], dtype=np.int64))
+        normalized = _normalize_vectors(vector.reshape(1, -1))
+        id_array = np.array([id], dtype=np.int64)
+
+        def _add() -> None:
+            with self._lock:
+                assert self.index is not None
+                self.index.add_with_ids(normalized, id_array)
+
+        await asyncio.to_thread(_add)
         await self.save_index()
 
     async def insert_batch(self, vectors: np.ndarray, ids: list[int]) -> None:
-        """批量插入向量"""
+        """L2-normalize and batch-insert vectors without blocking the event loop."""
         assert self.index is not None, "FAISS index is not initialized."
+        vectors = np.asarray(vectors, dtype=np.float32)
         if len(vectors.shape) != 2:
             raise ValueError(
                 f"向量必须是二维数组, 当前维度: {len(vectors.shape)}",
@@ -148,13 +233,21 @@ class EmbeddingStorage:
             raise ValueError(
                 f"向量维度不匹配, 期望: {self.dimension}, 实际: {vectors.shape[1]}",
             )
-        self.index.add_with_ids(vectors, np.array(ids, dtype=np.int64))
+        normalized = _normalize_vectors(vectors)
+        id_array = np.array(ids, dtype=np.int64)
+
+        def _add() -> None:
+            with self._lock:
+                assert self.index is not None
+                self.index.add_with_ids(normalized, id_array)
+
+        await asyncio.to_thread(_add)
         await self.save_index()
 
     async def search(self, vector: np.ndarray, k: int) -> tuple:
-        """搜索向量
+        """Search L2-normalized vectors off the event loop.
 
-        接受 1D (d,) 或 2D (1, d) 向量，自动展平为 Faiss 期望的 (1, d)。
+        Accepts 1D (d,) or 2D (1, d) arrays and flattens to (1, d).
         """
         assert self.index is not None, "FAISS index is not initialized."
         vector = np.asarray(vector, dtype=np.float32).ravel()
@@ -162,25 +255,44 @@ class EmbeddingStorage:
             raise ValueError(
                 f"向量维度不匹配, 期望: {self.dimension}, 实际: {vector.shape[0]}",
             )
-        distances, indices = self.index.search(vector.reshape(1, -1), k)
-        return distances, indices
+        normalized = _normalize_vectors(vector.reshape(1, -1))
+
+        def _search() -> tuple:
+            with self._lock:
+                assert self.index is not None
+                return self.index.search(normalized, k)
+
+        return await asyncio.to_thread(_search)
 
     async def delete(self, ids: list[int]) -> None:
-        """删除向量
+        """Delete vectors by ID off the event loop.
 
-        删除不存在的 ID 时 Faiss 会抛 RuntimeError。
-        由于 remove_ids 为幂等操作，此处忽略该错误。
+        Ignoring RuntimeError keeps removal idempotent when IDs are absent.
         """
         assert self.index is not None, "FAISS index is not initialized."
-        try:
-            self.index.remove_ids(np.array(ids, dtype=np.int64))
-        except RuntimeError:
-            # 幂等：删除已不存在的 ID，安全忽略
-            pass
+        id_array = np.array(ids, dtype=np.int64)
+
+        def _remove() -> None:
+            with self._lock:
+                assert self.index is not None
+                try:
+                    self.index.remove_ids(id_array)
+                except RuntimeError:
+                    pass
+
+        await asyncio.to_thread(_remove)
         await self.save_index()
 
     async def save_index(self) -> None:
-        """保存索引（兼容含非 ASCII 字符的 Windows 路径）"""
+        """Persist the index atomically off the event loop."""
         if self.index is None or not self.path:
             return
-        self._write_index(self.index, self.path)
+        path = self.path
+
+        def _save() -> None:
+            with self._lock:
+                if self.index is None:
+                    return
+                self._write_index(self.index, path)
+
+        await asyncio.to_thread(_save)

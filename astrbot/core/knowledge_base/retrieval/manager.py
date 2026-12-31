@@ -1,5 +1,7 @@
 """Coordinate dense and sparse retrieval, rank fusion, and optional reranking."""
 
+import asyncio
+import inspect
 import re
 import time
 import weakref
@@ -83,6 +85,15 @@ def _extract_http_status(exc: BaseException) -> int | None:
                 text_status = code
         current = current.__cause__ or current.__context__
     return text_status
+
+
+def _supports_query_embedding(vec_db: BaseVecDB) -> bool:
+    """Check whether ``vec_db.retrieve`` explicitly accepts ``query_embedding``."""
+    try:
+        sig = inspect.signature(vec_db.retrieve)
+    except (TypeError, ValueError):
+        return False
+    return "query_embedding" in sig.parameters
 
 
 def _resolve_rerank_provider_id(
@@ -289,28 +300,25 @@ class RetrievalManager:
 
         kb_ids = new_kb_ids
 
-        # 1. Search each vector index.
+        # 1. Run dense and sparse retrieval concurrently across requested bases.
         time_start = time.time()
-        dense_results = await self._dense_retrieve(
-            query=query,
-            kb_ids=kb_ids,
-            kb_options=kb_options,
+        dense_results, sparse_results = await asyncio.gather(
+            self._dense_retrieve(
+                query=query,
+                kb_ids=kb_ids,
+                kb_options=kb_options,
+            ),
+            self.sparse_retriever.retrieve(
+                query=query,
+                kb_ids=kb_ids,
+                kb_options=kb_options,
+            ),
         )
         time_end = time.time()
         logger.debug(
-            f"Dense retrieval across {len(kb_ids)} bases took {time_end - time_start:.2f}s and returned {len(dense_results)} results.",
-        )
-
-        # 2. Retrieve keyword matches where supported.
-        time_start = time.time()
-        sparse_results = await self.sparse_retriever.retrieve(
-            query=query,
-            kb_ids=kb_ids,
-            kb_options=kb_options,
-        )
-        time_end = time.time()
-        logger.debug(
-            f"Sparse retrieval across {len(kb_ids)} bases took {time_end - time_start:.2f}s and returned {len(sparse_results)} results.",
+            f"Dense and sparse retrieval across {len(kb_ids)} bases took "
+            f"{time_end - time_start:.2f}s and returned {len(dense_results)} dense "
+            f"and {len(sparse_results)} sparse results.",
         )
 
         # 3. Combine dense and sparse scores.
@@ -420,6 +428,9 @@ class RetrievalManager:
     ) -> list[Result]:
         """Combine dense hits from the requested knowledge bases.
 
+        Deduplicates query embedding calls for knowledge bases that share the
+        same embedding provider instance and runs searches concurrently.
+
         Args:
             query: Text to search for.
             kb_ids: Knowledge bases to search.
@@ -428,28 +439,83 @@ class RetrievalManager:
         Returns:
             Hits sorted by descending similarity.
         """
-        all_results: list[Result] = []
+        provider_groups: dict[int, tuple[object, list[str]]] = {}
+        standalone_kb_ids: list[str] = []
+
         for kb_id in kb_ids:
             if kb_id not in kb_options:
                 continue
+            vec_db: BaseVecDB = kb_options[kb_id]["vec_db"]
+            provider = getattr(vec_db, "embedding_provider", None)
+            if provider is not None and _supports_query_embedding(vec_db):
+                group_key = id(provider)
+                if group_key not in provider_groups:
+                    provider_groups[group_key] = (provider, [])
+                provider_groups[group_key][1].append(kb_id)
+            else:
+                standalone_kb_ids.append(kb_id)
+
+        async def _retrieve_one(
+            kb_id: str,
+            *,
+            query_embedding=None,
+            pass_query_embedding: bool = False,
+        ) -> list[Result]:
             try:
                 vec_db: BaseVecDB = kb_options[kb_id]["vec_db"]
                 dense_k = int(kb_options[kb_id]["top_k_dense"])
-                vec_results = await vec_db.retrieve(
-                    query=query,
-                    top_k=dense_k,
-                    fetch_k=dense_k * 2,
-                    rerank=False,  # Rerank once after fusion across all bases.
-                    metadata_filters={"kb_id": kb_id},
-                )
-
-                all_results.extend(vec_results)
+                kwargs = {
+                    "query": query,
+                    "top_k": dense_k,
+                    "fetch_k": dense_k * 2,
+                    "rerank": False,  # Rerank once after fusion across all bases.
+                    "metadata_filters": {"kb_id": kb_id},
+                }
+                if pass_query_embedding:
+                    kwargs["query_embedding"] = query_embedding
+                return await vec_db.retrieve(**kwargs)
             except Exception as e:
                 logger.error(
                     f"知识库 {kb_id} 稠密检索失败: {type(e).__name__}: {e}",
                     exc_info=True,
                 )
+                return []
 
+        async def _retrieve_group(
+            provider: object, group_kb_ids: list[str]
+        ) -> list[Result]:
+            try:
+                query_embedding = await provider.get_embedding(query)  # type: ignore[attr-defined]
+            except Exception as e:
+                for kb_id in group_kb_ids:
+                    logger.error(
+                        f"知识库 {kb_id} 稠密检索失败: {type(e).__name__}: {e}",
+                        exc_info=True,
+                    )
+                return []
+            group_batches = await asyncio.gather(
+                *(
+                    _retrieve_one(
+                        kb_id,
+                        query_embedding=query_embedding,
+                        pass_query_embedding=True,
+                    )
+                    for kb_id in group_kb_ids
+                )
+            )
+            return [item for batch in group_batches for item in batch]
+
+        tasks = []
+        for provider, group_kb_ids in provider_groups.values():
+            if len(group_kb_ids) >= 2:
+                tasks.append(_retrieve_group(provider, group_kb_ids))
+            else:
+                standalone_kb_ids.extend(group_kb_ids)
+        for kb_id in standalone_kb_ids:
+            tasks.append(_retrieve_one(kb_id))
+
+        batches = await asyncio.gather(*tasks) if tasks else []
+        all_results = [item for batch in batches for item in batch]
         all_results.sort(key=lambda x: x.similarity, reverse=True)
         return all_results
 
